@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # The target arch: x86_64 macOS. macos-13 is the last free Intel
+    # runner; SHINE_MIN_OS_MAJOR lowers doctor's floor for it (§ doctor).
+    runs-on: macos-13
+    env:
+      SHINE_MIN_OS_MAJOR: "13"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: unit tests
+        run: cargo test
+      - name: build
+        run: cargo build --release
+      - name: e2e (lifecycle + cache-hit gate)
+        run: e2e/run.sh
+      - name: e2e (ruby formula path + cache-hit gate)
+        run: e2e/ruby.sh

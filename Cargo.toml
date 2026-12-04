@@ -1,0 +1,24 @@
+[package]
+name = "moonshine"
+version = "0.2.1"
+edition = "2024"
+authors = ["AXIOM"]
+license = "Apache-2.0"
+
+# dont add a description
+
+[[bin]]
+name = "shine"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1"
+xz2 = "0.1"
+bzip2 = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+sha2 = "0.10"
+tar = "0.4"
+ureq = "2"
