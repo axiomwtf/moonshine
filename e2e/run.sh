@@ -70,7 +70,7 @@ START="$(now_ms)"
 $(cat "$ROOT/upgrade.out")"
 ELAPSED="$(( $(now_ms) - START ))"
 [ "$ELAPSED" -lt 1000 ] || fail "cache-hit upgrade took ${ELAPSED}ms — the gate is <1000ms"
-grep -q "cache:     hit" "$ROOT/upgrade.out" || fail "upgrade was not a cache hit:
+grep -q "Using cached build" "$ROOT/upgrade.out" || fail "upgrade was not a cache hit:
 $(cat "$ROOT/upgrade.out")"
 grep -q "hello	2.12.3" "$ROOT/shine.lock" || fail "lock not updated to 2.12.3"
 "$ROOT/bin/hello" | grep -q "Hello, world!" || fail "upgraded binary broken"

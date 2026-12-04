@@ -42,7 +42,7 @@ echo "== install: hello from source"
     cat "$ROOT/install.log"; fail "install hello failed"; }
 # A warm machine-wide cache makes the first install a hit — both paths
 # prove the ruby registry was used to resolve.
-grep -q "ruby plan\|cache:     hit" "$ROOT/install.log" || {
+grep -q "ruby plan\|Using cached build" "$ROOT/install.log" || {
     cat "$ROOT/install.log"; fail "install did not use the ruby plan path"; }
 
 echo "== run: the built binary works"
@@ -56,7 +56,7 @@ T0="$(now_ms)"
     cat "$ROOT/reinstall.log"; fail "reinstall failed"; }
 T1="$(now_ms)"
 DT=$((T1 - T0))
-grep -q "cache:     hit" "$ROOT/reinstall.log" || fail "reinstall was not a cache hit"
+grep -q "Using cached build" "$ROOT/reinstall.log" || fail "reinstall was not a cache hit"
 [ "$DT" -lt 1000 ] || fail "cache-hit reinstall took ${DT}ms (gate: <1000ms)"
 
 echo "e2e: ruby path OK (${DT}ms cache hit)"

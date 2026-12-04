@@ -4,7 +4,7 @@
 
 use crate::formula::BuildSystem;
 use crate::ruby::{self, Step};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -66,6 +66,12 @@ fn run(
         {
             command.env("PATH", format!("{}:{path}", pbin.display()));
         }
+    }
+    // Quiet by default; -v/--verbose streams the compiler output live.
+    if crate::verbose() {
+        let status = command.status().with_context(|| format!("running {cmd}"))?;
+        ensure!(status.success(), "{cmd} failed");
+        return Ok(());
     }
     let out = command.output().with_context(|| format!("running {cmd}"))?;
     if out.status.success() {

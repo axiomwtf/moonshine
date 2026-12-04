@@ -22,8 +22,19 @@ const CASK_REGISTRY_URL: &str = "https://github.com/Homebrew/homebrew-cask";
 #[derive(Parser)]
 #[command(name = "shine", version, about = "Homebrew for Intel Macs")]
 struct Cli {
+    /// Show the detailed log: URLs, sizes, hashes, git and compiler output
+    #[arg(short = 'v', long, global = true)]
+    verbose: bool,
+
     #[command(subcommand)]
     command: Command,
+}
+
+/// -v/--verbose: restore the detailed log the quiet default hides.
+static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn verbose() -> bool {
+    VERBOSE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Subcommand)]
@@ -132,16 +143,39 @@ fn git(args: &[&str]) -> Result<()> {
     // Registry clones are infrastructure: always plain https, no user
     // config (insteadOf rewrites, proxies, credential helpers) and no
     // interactive prompts — a rewrite to ssh or a passphrase prompt is
-    // what makes `shine update` appear to hang.
-    let status = std::process::Command::new("git")
+    // what makes `shine update` appear to hang. Output is captured:
+    // friendly by default, loud only on failure.
+    let mut command = std::process::Command::new("git");
+    command
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .status()
+        .env("GIT_CLONE_PROGRESS", "");
+    if verbose() {
+        let status = command.status().context("running git (is it installed?)")?;
+        ensure!(status.success(), "git {args:?} failed");
+        return Ok(());
+    }
+    let out = command
+        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .output()
         .context("running git (is it installed?)")?;
-    ensure!(status.success(), "git {args:?} failed");
-    Ok(())
+    if out.status.success() {
+        return Ok(());
+    }
+    let tail = if out.stderr.trim_ascii().is_empty() {
+        String::from_utf8_lossy(&out.stdout).to_string()
+    } else {
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    let lines: Vec<&str> = tail.lines().collect();
+    let skip = lines.len().saturating_sub(10);
+    for line in &lines[skip..] {
+        eprintln!("{line}");
+    }
+    bail!("git {args:?} failed");
 }
 
 fn archive_ext(url: &str) -> Result<&'static str> {
@@ -178,11 +212,38 @@ fn check_cask_requirements(name: &str, c: &CaskFormula) -> Result<()> {
 }
 
 /// Interpolate an app/binary source path: same vars as the URL, with
-/// `#{appdir}` pointing into the Caskroom cell.
+/// `#{appdir}` pointing at the applications dir — apps live there for
+/// real, not behind a symlink.
 fn interp_artifact(src: &str, c: &CaskFormula) -> Result<String> {
     let (y, m) = now_ym();
     let s = cask::interp(src, c, y, m).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(s.replace("{APPDIR}", &caskroom().display().to_string()))
+    Ok(s.replace("{APPDIR}", &apps_dir().display().to_string()))
+}
+
+/// What a cask cell installed, so uninstall can remove real files
+/// instead of chasing symlinks.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct CaskReceipt {
+    version: String,
+    /// App bundle names placed in the applications dir.
+    apps: Vec<String>,
+    /// Binary names placed in the shine bin dir.
+    bins: Vec<String>,
+}
+
+fn receipt_path(cell: &Path) -> PathBuf {
+    cell.join("receipt.json")
+}
+
+fn write_receipt(cell: &Path, r: &CaskReceipt) -> Result<()> {
+    let f = std::fs::File::create(receipt_path(cell))?;
+    serde_json::to_writer_pretty(std::io::BufWriter::new(f), r)?;
+    Ok(())
+}
+
+fn read_receipt(cell: &Path) -> Option<CaskReceipt> {
+    let f = std::fs::File::open(receipt_path(cell)).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(f)).ok()
 }
 
 fn cask_installed_version(name: &str) -> Option<String> {
@@ -198,11 +259,22 @@ fn cask_installed_version(name: &str) -> Option<String> {
     versions.pop()
 }
 
-fn move_into_cell(src: &Path, cell: &Path, dest_name: &str) -> Result<PathBuf> {
-    let dest = cell.join(dest_name);
+/// Move a directory (an .app bundle) to its final home — the
+/// applications dir — as a real directory, never a symlink. Rename
+/// when the volume allows, recursive copy otherwise.
+fn move_into_apps(src: &Path, dest_name: &str) -> Result<PathBuf> {
+    let dest = apps_dir().join(dest_name);
+    if src == dest {
+        return Ok(dest);
+    }
+    if dest.exists() {
+        bail!(
+            "{} already exists — remove it first, then retry",
+            dest.display()
+        );
+    }
+    std::fs::create_dir_all(apps_dir())?;
     if src.is_dir() {
-        // Same volume (both under the Caskroom), so rename is cheap;
-        // fall back to a recursive copy for cross-volume edge cases.
         if std::fs::rename(src, &dest).is_err() {
             copy_dir(src, &dest)?;
             let _ = std::fs::remove_dir_all(src);
@@ -254,6 +326,7 @@ fn extract_cask_archive(archive: &Path, work: &Path) -> Result<()> {
             .arg(archive)
             .arg("-d")
             .arg(work)
+            .stderr(std::process::Stdio::piped())
             .status()
             .context("running unzip")?;
         ensure!(status.success(), "unzip failed for {name}");
@@ -261,10 +334,12 @@ fn extract_cask_archive(archive: &Path, work: &Path) -> Result<()> {
         let mp = work.join(".dmg-mount");
         std::fs::create_dir_all(&mp)?;
         let status = std::process::Command::new("hdiutil")
-            .args(["attach", "-nobrowse", "-readonly", "-noautoopen"])
+            .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-quiet"])
             .arg("-mountpoint")
             .arg(&mp)
             .arg(archive)
+            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .status()
             .context("running hdiutil")?;
         ensure!(status.success(), "hdiutil attach failed for {name}");
@@ -280,8 +355,10 @@ fn extract_cask_archive(archive: &Path, work: &Path) -> Result<()> {
         // Detach even on failure — a stuck mount is worse than a
         // failed install.
         let _ = std::process::Command::new("hdiutil")
-            .args(["detach", "-force"])
+            .args(["detach", "-force", "-quiet"])
             .arg(&mp)
+            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .status();
         result?;
     } else if name.ends_with(".tar.gz")
@@ -311,21 +388,29 @@ fn install_cask(name: &str, c: &CaskFormula) -> Result<()> {
     let (year, month) = now_ym();
     let url = cask::interp(url, c, year, month).map_err(|e| anyhow::anyhow!("{e}"))?;
     let ext = archive_ext(&url)?;
-    let started = std::time::Instant::now();
     let root = shine_root();
 
     let archive = root
         .join("Store/downloads")
         .join(format!("{name}-{version}.cask{ext}"));
     if archive.exists() {
-        println!("cached:    {}", archive.display());
+        if verbose() {
+            println!("cached:    {}", archive.display());
+        }
     } else {
-        println!("fetching:  {url}");
+        println!("==> Downloading {name} {version}");
+        if verbose() {
+            println!("           {url}");
+        }
         let n = fetch::download(&url, &archive)?;
-        println!("           {n} bytes");
+        if verbose() {
+            println!("           {n} bytes");
+        }
     }
     if c.no_check {
-        println!("verified:  skipped (sha256 :no_check — upstream moves the artifact)");
+        if verbose() {
+            println!("verified:  skipped (sha256 :no_check — upstream moves the artifact)");
+        }
     } else {
         let sha = c
             .sha256
@@ -336,7 +421,9 @@ fn install_cask(name: &str, c: &CaskFormula) -> Result<()> {
             got == sha,
             "sha256 mismatch for {name}: expected {sha}, got {got}"
         );
-        println!("verified:  sha256 ok");
+        if verbose() {
+            println!("verified:  sha256 ok");
+        }
     }
 
     std::fs::create_dir_all(&cell)?;
@@ -356,10 +443,7 @@ fn install_cask(name: &str, c: &CaskFormula) -> Result<()> {
             .context("running sudo installer")?;
         ensure!(status.success(), "installer failed for {name}");
         let _ = std::fs::remove_dir_all(&work);
-        println!(
-            "installed: {name} {version} -> system (pkg receipt; {:.1}s)",
-            started.elapsed().as_secs_f64()
-        );
+        println!("installed: {name} {version} -> system (pkg)");
         lock_upsert(name, &version, c.sha256.as_deref().unwrap_or("pkg"), "cask")?;
         return Ok(());
     }
@@ -376,13 +460,18 @@ fn install_cask(name: &str, c: &CaskFormula) -> Result<()> {
 
     // Apps: declared sources first (relative to the archive root),
     // then anything the archive contained if the cask declares none.
-    let mut installed_apps = 0;
+    // Apps land in the applications dir as real directories.
+    let mut receipt = CaskReceipt {
+        version: version.clone(),
+        apps: Vec::new(),
+        bins: Vec::new(),
+    };
     if !c.apps.is_empty() {
         for app in &c.apps {
             let src = interp_artifact(&app.src, c)?;
-            // #{appdir} paths point into already-installed cells;
-            // plain paths point into the extracted archive.
-            let (from, in_cell) = if app.src.contains("{APPDIR}") {
+            // #{appdir} paths point into the applications dir (already
+            // installed); plain paths point into the extracted archive.
+            let (from, in_apps) = if app.src.contains("{APPDIR}") {
                 (PathBuf::from(&src), true)
             } else {
                 (work.join(&src), false)
@@ -416,45 +505,29 @@ fn install_cask(name: &str, c: &CaskFormula) -> Result<()> {
                         .map(|f| f.to_string_lossy().to_string())
                         .unwrap_or_default()
                 });
-            let dest = if in_cell {
-                // Already inside the Caskroom — just rename within it.
-                let target = cell.join(&dest_name);
+            if in_apps {
+                // Already living in the applications dir under an old
+                // name — rename it to the declared target.
+                let target = apps_dir().join(&dest_name);
                 if app_path != target {
                     std::fs::rename(&app_path, &target)
-                        .with_context(|| format!("moving {}", app_path.display()))?;
+                        .with_context(|| format!("renaming {}", app_path.display()))?;
                 }
-                target
             } else {
-                move_into_cell(&app_path, &cell, &dest_name)?
-            };
-            // Link into /Applications (or SHINE_APPS_DIR).
-            let link = apps_dir().join(&dest_name);
-            if link.exists() && !link.is_symlink() {
-                bail!(
-                    "{} already exists and is not a shine link — remove it first",
-                    link.display()
-                );
+                move_into_apps(&app_path, &dest_name)?;
             }
-            let _ = std::fs::remove_file(&link);
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&dest, &link)
-                .with_context(|| format!("linking {} into {}", dest.display(), link.display()))?;
-            installed_apps += 1;
+            receipt.apps.push(dest_name);
         }
     } else if c.binaries.is_empty() && c.pkgs.is_empty() {
         // No declarations at all: install every .app the archive has.
         for app in find_app_dirs(&work) {
             let dest_name = app.file_name().unwrap().to_string_lossy().to_string();
-            let dest = move_into_cell(&app, &cell, &dest_name)?;
-            let link = apps_dir().join(&dest_name);
-            let _ = std::fs::remove_file(&link);
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&dest, &link)?;
-            installed_apps += 1;
+            move_into_apps(&app, &dest_name)?;
+            receipt.apps.push(dest_name);
         }
     }
 
-    // Binaries: CLI entry points, into the shine bin dir.
+    // Binaries: CLI entry points, as real files in the shine bin dir.
     let prefix_bin = root.join("bin");
     std::fs::create_dir_all(&prefix_bin)?;
     for b in &c.binaries {
@@ -464,18 +537,17 @@ fn install_cask(name: &str, c: &CaskFormula) -> Result<()> {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        let (from, in_cell) = if b.src.contains("{APPDIR}") {
+        let (from, in_apps) = if b.src.contains("{APPDIR}") {
             (PathBuf::from(&src), true)
         } else {
             (work.join(&src), false)
         };
-        let from_exists = from.exists();
-        let bin_path = if from_exists {
-            from.clone()
+        let bin_path = if from.exists() {
+            from
         } else {
             let want = fname.clone();
             let mut found = None;
-            let mut stack = vec![if in_cell { cell.clone() } else { work.clone() }];
+            let mut stack = vec![if in_apps { apps_dir() } else { work.clone() }];
             while let Some(dir) = stack.pop() {
                 if let Ok(entries) = std::fs::read_dir(&dir) {
                     for e in entries.flatten() {
@@ -505,28 +577,40 @@ fn install_cask(name: &str, c: &CaskFormula) -> Result<()> {
             .map(|t| interp_artifact(t, c))
             .transpose()?
             .unwrap_or_else(|| fname.to_string());
-        let cell_bin = cell.join("bin");
-        std::fs::create_dir_all(&cell_bin)?;
-        let dest = cell_bin.join(&dest_name);
-        if from == bin_path && !bin_path.starts_with(&cell) {
+        let dest = prefix_bin.join(&dest_name);
+        let _ = std::fs::remove_file(&dest);
+        if bin_path == dest {
+            // Already in place under the right name.
+        } else {
             std::fs::copy(&bin_path, &dest)
-                .with_context(|| format!("staging {}", bin_path.display()))?;
-        } else if bin_path != dest {
-            std::fs::rename(&bin_path, &dest)
-                .or_else(|_| std::fs::copy(&bin_path, &dest).map(|_| ()))?;
+                .with_context(|| format!("installing {}", bin_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+            }
         }
-        let link = prefix_bin.join(&dest_name);
-        let _ = std::fs::remove_file(&link);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&dest, &link)?;
+        receipt.bins.push(dest_name);
     }
+    write_receipt(&cell, &receipt)?;
 
     let _ = std::fs::remove_dir_all(&work);
-    println!(
-        "installed: {name} {version} -> {} ({:.1}s total, {installed_apps} app(s))",
-        cell.display(),
-        started.elapsed().as_secs_f64()
-    );
+    if !receipt.apps.is_empty() {
+        let apps: Vec<String> = receipt
+            .apps
+            .iter()
+            .map(|a| apps_dir().join(a).display().to_string())
+            .collect();
+        println!("installed: {name} {version} -> {}", apps.join(", "));
+    } else if !receipt.bins.is_empty() {
+        println!(
+            "installed: {name} {version} -> {} ({})",
+            prefix_bin.display(),
+            receipt.bins.join(", ")
+        );
+    } else if ext != ".pkg" && ext != ".mpkg" {
+        println!("installed: {name} {version}");
+    }
     lock_upsert(
         name,
         &version,
@@ -541,28 +625,34 @@ fn uninstall_cask(name: &str, zap: bool) -> Result<()> {
         bail!("{name}: cask not installed");
     };
     let cell = caskroom().join(name).join(&version);
-    // Quit the app first, best effort — a running app holds the bundle.
-    if let Ok(entries) = std::fs::read_dir(apps_dir()) {
-        for e in entries.flatten() {
-            let p = e.path();
-            match std::fs::read_link(&p) {
-                Ok(t) if t.starts_with(&cell) => {
+    let receipt = read_receipt(&cell);
+    // Real app bundles and binaries recorded in the receipt.
+    if let Some(r) = &receipt {
+        for app in &r.apps {
+            let p = apps_dir().join(app);
+            if p.is_symlink() || p.is_dir() || p.exists() {
+                if p.is_dir() && !p.is_symlink() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
                     let _ = std::fs::remove_file(&p);
                 }
-                _ => {}
             }
         }
+        let prefix_bin = shine_root().join("bin");
+        for bin in &r.bins {
+            let _ = std::fs::remove_file(prefix_bin.join(bin));
+        }
     }
-    // Binary-cask links in the shine bin dir also point into the cell.
-    let prefix_bin = shine_root().join("bin");
-    if let Ok(entries) = std::fs::read_dir(&prefix_bin) {
-        for e in entries.flatten() {
-            let p = e.path();
-            match std::fs::read_link(&p) {
-                Ok(t) if t.starts_with(&cell) => {
+    // Legacy installs (pre-receipt) used symlinks into the cell.
+    for dir in [apps_dir(), shine_root().join("bin")] {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if let Ok(t) = std::fs::read_link(&p)
+                    && t.starts_with(&cell)
+                {
                     let _ = std::fs::remove_file(&p);
                 }
-                _ => {}
             }
         }
     }
@@ -679,21 +769,20 @@ fn install_ruby_in(
                     Some(req) => same_major(&v, req),
                 };
                 if satisfied {
-                    println!("dep:       {} {v} (installed, close enough)", dep.name);
+                    println!("==> Dependency {} {v}: already installed", dep.name);
                     continue;
                 }
                 println!(
-                    "dep:       {v} installed but {} is required — installing alongside",
+                    "==> Dependency {}: {v} installed, need {} — installing alongside",
+                    dep.name,
                     required.as_deref().unwrap_or("?")
                 );
             }
             match reg.lookup(&dep.name)? {
                 Some(FormulaInfo::Native(f)) => {
-                    println!("dep:       {} (installing)", dep.name);
                     install(&dep.name, &f)?;
                 }
                 Some(FormulaInfo::Ruby(dr)) => {
-                    println!("dep:       {} (installing)", dep.name);
                     install_ruby_in(reg, &dep.name, &dr, stack)?;
                 }
                 Some(FormulaInfo::Cask(_)) | None => {
@@ -795,7 +884,10 @@ fn install_plan(
                     })
                     .collect()
             };
-            println!("cache:     hit ({key})");
+            println!("==> Using cached build of {name} {version}");
+            if verbose() {
+                println!("           {key}");
+            }
             (entry.dir.join("bin"), names)
         }
         None => {
@@ -804,18 +896,27 @@ fn install_plan(
                 .join("Store/downloads")
                 .join(format!("{name}-{version}.src{ext}"));
             if archive.exists() {
-                println!("cached:    {}", archive.display());
+                if verbose() {
+                    println!("cached:    {}", archive.display());
+                }
             } else {
-                println!("fetching:  {source}");
+                println!("==> Downloading {name} {version}");
+                if verbose() {
+                    println!("           {source}");
+                }
                 let n = fetch::download(source, &archive)?;
-                println!("           {n} bytes");
+                if verbose() {
+                    println!("           {n} bytes");
+                }
             }
             let got = fetch::sha256_file(&archive)?;
             ensure!(
                 got == sha256,
                 "sha256 mismatch for {name}: expected {sha256}, got {got}",
             );
-            println!("verified:  sha256 ok");
+            if verbose() {
+                println!("verified:  sha256 ok");
+            }
 
             let build_dir = root.join("Store/build").join(format!("{name}-{version}"));
             let _ = std::fs::remove_dir_all(&build_dir);
@@ -825,7 +926,7 @@ fn install_plan(
 
             match &plan {
                 BuildPlan::Native { system, bins } => {
-                    println!("building:  {name} {version} ({system})");
+                    println!("==> Building {name} {version} ({system})");
                     build::build(*system, &src, &stage, Some(cache.ccache_dir()), Some(&root))?;
                     let found = build::find_artifacts(&src, &stage, bins)?;
                     let names = found
@@ -836,19 +937,14 @@ fn install_plan(
                                 .unwrap_or_default()
                         })
                         .collect::<Vec<_>>();
-                    println!("built:     {:.1}s", started.elapsed().as_secs_f64());
                     let dir = cache.put(&key, name, version, &names, &found)?.dir;
                     (dir.join("bin"), names)
                 }
                 BuildPlan::Ruby(p) => {
-                    println!(
-                        "building:  {name} {version} (ruby plan, {} steps)",
-                        p.steps.len()
-                    );
+                    println!("==> Building {name} {version}");
                     build::run_plan(p, &src, &stage, Some(cache.ccache_dir()), Some(&root))?;
                     let found = build::find_ruby_artifacts(p, &src, &stage)?;
                     let names = found.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>();
-                    println!("built:     {:.1}s", started.elapsed().as_secs_f64());
                     let paths: Vec<PathBuf> = found.iter().map(|(p, _)| p.clone()).collect();
                     let dir = cache.put(&key, name, version, &names, &paths)?.dir;
                     (dir.join("bin"), names)
@@ -885,12 +981,9 @@ fn install_plan(
     }
 
     println!(
-        "installed: {name} {version} -> {} ({:.1}s total)",
-        cell.display(),
-        started.elapsed().as_secs_f64()
-    );
-    println!(
-        "bin:       {} (add to PATH if needed)",
+        "{name} {version} installed ({:.1}s) — {} binaries in {}",
+        started.elapsed().as_secs_f64(),
+        dest_names.len(),
         prefix_bin.display()
     );
     lock_upsert(name, version, sha256, &key)?;
@@ -1036,10 +1129,7 @@ fn update_registry() -> Result<()> {
     } else if root.exists() && std::fs::read_dir(&root)?.next().is_some() {
         // A non-git registry (e.g. a native x86_64.yaml checkout) is
         // left exactly as it is — update only manages git clones.
-        println!(
-            "registry: {} — not a git checkout, left as-is",
-            root.display()
-        );
+        println!("homebrew-core: not a git checkout, left as-is");
     } else {
         if let Some(parent) = root.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1054,8 +1144,8 @@ fn update_registry() -> Result<()> {
         ])?;
     }
     match Registry::open(&root) {
-        Ok(reg) => println!("registry: {} — {}", root.display(), reg.source_kind()),
-        Err(e) => println!("registry: {} — unusable: {e:#}", root.display()),
+        Ok(_) => println!("homebrew-core: updated"),
+        Err(e) => println!("homebrew-core: unusable: {e:#}"),
     }
 
     // Casks: second registry (homebrew/cask). Failure here is not
@@ -1083,8 +1173,8 @@ fn update_registry() -> Result<()> {
         ])
     };
     match cask_result {
-        Ok(()) => println!("casks:     {} — homebrew/cask", croot.display()),
-        Err(e) => println!("casks:     unavailable ({e:#})"),
+        Ok(()) => println!("homebrew-cask: updated"),
+        Err(e) => println!("homebrew-cask: unavailable ({e:#})"),
     }
     Ok(())
 }
@@ -1303,7 +1393,11 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    if cli.verbose {
+        VERBOSE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    match cli.command {
         Command::Install { pkg } => {
             let reg = open_registry()?;
             match reg.lookup(&pkg)? {
