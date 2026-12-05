@@ -129,6 +129,12 @@ pub fn parse(token: &str, text: &str) -> CaskFormula {
             in_zap = false;
             continue;
         }
+        // Ruby assignments inside do-blocks (livecheck strategies etc.)
+        // share stanza prefixes (`version = release.dig(...)`) — never
+        // treat them as DSL stanzas.
+        if t.split_whitespace().nth(1) == Some("=") {
+            continue;
+        }
         if in_zap {
             for s in quoted(t) {
                 c.zap.push(s);
@@ -448,5 +454,37 @@ end
         assert_eq!(c.min_os, Some(15));
         assert_eq!(c.quit, vec!["com.z.app".to_string()]);
         assert_eq!(c.zap.len(), 2);
+    }
+
+    #[test]
+    fn livecheck_assignment_does_not_hijack_version() {
+        // dotnet-sdk regression: `version = release.dig("sdk", "version")`
+        // inside a do-block must not overwrite `version "11.0.100"`.
+        let text = r##"cask "dotnet-sdk" do
+  version "11.0.100"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+  url "https://example.com/dotnet-sdk-#{version}-osx-#{arch}.pkg"
+
+  arch arm: "arm64", intel: "x64"
+
+  livecheck do
+    url "https://example.com/#{version.major_minor}/releases.json"
+    strategy :json do |json|
+      version = json.dig("sdk", "version")
+      next unless version&.match(/^11\./)
+      version
+    end
+  end
+
+  pkg "dotnet-sdk-#{version.csv.first}-osx-#{arch}.pkg"
+end
+"##;
+        let c = parse("dotnet-sdk", text);
+        assert_eq!(c.version.as_deref(), Some("11.0.100"));
+        assert!(c.latest == false);
+        let (y, m) = (2025, 12);
+        let url = interp(c.url.as_deref().unwrap(), &c, y, m).unwrap();
+        assert_eq!(url, "https://example.com/dotnet-sdk-11.0.100-osx-x64.pkg");
     }
 }
